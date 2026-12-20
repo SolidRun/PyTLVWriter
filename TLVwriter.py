@@ -245,18 +245,19 @@ class EepromIO:
 # TLV parsing / building
 # -----------------------------
 def parse_and_display(raw: bytes):
-    if len(raw) < 11:
+    if len(raw) < TLV_HEADER_LEN:
         print("Data too short to contain TLV header.")
         return
 
     sig = raw[:8].rstrip(b'\x00')
     version = raw[8]
     payload_len = struct.unpack('<H', raw[9:11])[0]
-    payload = raw[11:11+payload_len]
+    payload = raw[TLV_HEADER_LEN:TLV_HEADER_LEN + payload_len]
 
     print(f"Signature: {sig.decode(errors='ignore')}, Version: {version}, Payload length: {payload_len}")
 
     idx = 0
+    crc_found = False
     while idx < len(payload):
         if idx + 2 > len(payload):
             print("Incomplete TLV entry at end of payload.")
@@ -267,21 +268,33 @@ def parse_and_display(raw: bytes):
         v = payload[idx+2:idx+2+l]
 
         if t == CRC_CODE:
-            if len(v) >= 4:
-                crc_val = struct.unpack('<I', v[:4])[0]
-                print(f"CRC: 0x{crc_val:08X}")
+            crc_found = True
+            if l == 4 and len(v) == 4:
+                stored = struct.unpack('<I', v)[0]
+                # The CRC covers everything up to and including the CRC entry's type and length bytes
+                computed = binascii.crc32(raw[:TLV_HEADER_LEN + idx + 2]) & 0xFFFFFFFF
+                if stored == computed:
+                    success(f"CRC: 0x{stored:08X} (OK)")
+                else:
+                    warning(f"CRC: 0x{stored:08X} MISMATCH (computed 0x{computed:08X})")
             else:
                 print("CRC entry malformed.")
             break
 
         name = REVERSE_KEYS.get(t, f"Unknown(0x{t:02X})")
-        try:
-            val_str = v.decode('ascii')
-        except Exception:
-            val_str = binascii.hexlify(v).decode()
+        if t == KEYS["TLV_CODE_CHS_TYPE"]:
+            val_str = "0x" + v.hex().upper()
+        else:
+            try:
+                val_str = v.decode('ascii')
+            except Exception:
+                val_str = binascii.hexlify(v).decode()
         print(f"{name} (0x{t:02X}), Length: {l}, Value: {val_str}")
 
         idx += 2 + l
+
+    if not crc_found:
+        warning("No CRC entry found in TLV payload.")
 
 def clear_immutable(path):
     fd = os.open(path, os.O_RDONLY)
