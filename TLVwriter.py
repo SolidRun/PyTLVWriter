@@ -20,6 +20,7 @@ SMBUS_BLOCK_MAX = 32
 FS_IOC_SETFLAGS = 0x40086602
 
 # EFI variable configuration
+EFI_VARS_DIR = "/sys/firmware/efi/efivars"
 EFI_VAR_NAME = "ConfigCodeTemporary"
 EFI_VAR_GUID = "20D7915C-5ED8-4455-A55A-315B328A633A"
 EFI_ATTRS = 0x1 | 0x2 | 0x4  # NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS
@@ -118,6 +119,13 @@ def addr_space_max_bytes(addr_width: int) -> int:
     if addr_width == 16:
         return 65536
     raise TLVError(f"Unsupported addr_width: {addr_width}")
+
+def first_mismatch(expected: bytes, actual: bytes) -> int:
+    """Index of the first differing byte, or the shorter length if one is a prefix of the other."""
+    return next((
+        i for i, (expected_byte, actual_byte) in enumerate(zip(expected, actual))
+        if expected_byte != actual_byte
+    ), min(len(expected), len(actual)))
 
 # -----------------------------
 # EEPROM I/O (smbus for 8-bit, smbus2 for 16-bit)
@@ -305,9 +313,12 @@ def clear_immutable(path):
     fcntl.ioctl(fd, FS_IOC_SETFLAGS, struct.pack('I', 0))
     os.close(fd)
 
+def efi_var_path() -> str:
+    return os.path.join(EFI_VARS_DIR, f"{EFI_VAR_NAME}-{EFI_VAR_GUID}")
+
 def write_efi_variable(value_str: str):
     data = value_str.encode('utf-8')
-    var_path = f"/sys/firmware/efi/efivars/{EFI_VAR_NAME}-{EFI_VAR_GUID}"
+    var_path = efi_var_path()
     payload = struct.pack('<I', EFI_ATTRS) + data
 
     if os.path.exists(var_path):
@@ -322,6 +333,25 @@ def write_efi_variable(value_str: str):
         raise TLVError(f"Unable to write EFI variable: {e}")
 
     success(f"Config code EFI variable {EFI_VAR_NAME} set successfully\n")
+
+def verify_efi_variable(value_str: str):
+    """Read the EFI variable back and compare its data (after the 4 attribute bytes)."""
+    expected = value_str.encode('utf-8')
+    try:
+        with open(efi_var_path(), 'rb') as f:
+            actual = f.read()[4:]
+    except OSError as e:
+        raise TLVError(f"EFI variable verification failed: unable to read {EFI_VAR_NAME}: {e}")
+
+    if actual != expected:
+        i = first_mismatch(expected, actual)
+        if i >= min(len(expected), len(actual)):
+            raise TLVError(f"EFI variable verification failed: expected {len(expected)} bytes, "
+                           f"read {len(actual)}")
+        raise TLVError(f"EFI variable verification failed at byte {i}: "
+                       f"expected 0x{expected[i]:02X}, read 0x{actual[i]:02X}")
+
+    success(f"EFI variable verification successful ({len(expected)} bytes matched).")
 
 def encode_value(key: str, value: str) -> bytes:
     """Validate one EEPROM TLV field and return its value bytes."""
@@ -515,10 +545,7 @@ def verify_region(eio: EepromIO, expected: bytes, page_size: int,
 
     actual = bytes(actual)
     if actual != expected:
-        mismatch = next((
-            i for i, (expected_byte, actual_byte) in enumerate(zip(expected, actual))
-            if expected_byte != actual_byte
-        ), min(len(expected), len(actual)))
+        mismatch = first_mismatch(expected, actual)
         if mismatch >= len(actual):
             raise TLVError(
                 f"EEPROM verification failed: read only {len(actual)} of "
@@ -591,7 +618,7 @@ def main():
     parser.add_argument('-y', '--yes',    action='store_true', help='Skip confirmation prompt')
     parser.add_argument('-b', '--binary', action='store_true', help='Save TLV binary to file only')
     parser.add_argument('-v', '--verify', action='store_true',
-                        help='Read back and verify EEPROM contents after writing')
+                        help='Read back and verify EEPROM contents (and the CONFIG_CODE EFI variable) after writing')
 
     parser.add_argument('--addr-width',   type=int, choices=[8, 16], default=8,
                         help='EEPROM internal address width in bits (8 or 16)')
@@ -705,6 +732,9 @@ def main():
 
             if args.verify:
                 verify_region(eio, tlv_data, eio.page_size, args.offset)
+
+        if args.verify and config_code is not None:
+            verify_efi_variable(config_code)
 
     except TLVError as e:
         error(str(e))
