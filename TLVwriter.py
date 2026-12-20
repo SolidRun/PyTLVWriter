@@ -216,28 +216,25 @@ class EepromIO:
         """
         Optional ACK polling after a write cycle.
         This is best-effort; not all adapters behave identically.
+        Warns if the device does not ACK within timeout_s.
         """
         end = time.time() + timeout_s
-
-        if self.addr_width == 8:
-            while time.time() < end:
-                try:
-                    _ = self._bus.read_byte_data(self.dev_addr, offset & 0xFF)
-                    return
-                except Exception:
-                    time.sleep(0.005)
-            return
-
-        # 16-bit: attempt a small "address pointer set" write; retry until it works
         hi = (offset >> 8) & 0xFF
         lo = offset & 0xFF
+
         while time.time() < end:
             try:
-                msg = self._i2c_msg.write(self.dev_addr, [hi, lo])
-                self._bus.i2c_rdwr(msg)
+                if self.addr_width == 8:
+                    self._bus.read_byte_data(self.dev_addr, lo)
+                else:
+                    # 16-bit: a small "address pointer set" write succeeds once the cycle is done
+                    self._bus.i2c_rdwr(self._i2c_msg.write(self.dev_addr, [hi, lo]))
                 return
             except Exception:
                 time.sleep(0.005)
+
+        warning(f"EEPROM 0x{self.dev_addr:02X} did not ACK within {timeout_s:g}s after the write "
+                f"at offset 0x{offset:X}; the write may not have completed.")
 
 # -----------------------------
 # TLV parsing / building
