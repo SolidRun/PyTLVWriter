@@ -11,6 +11,7 @@ import argparse
 # Defaults
 # -----------------------------
 DEFAULT_PAGE_SIZE = 16
+BINARY_OUTPUT_PATH = "/tmp/eeprom_tlv.bin"
 
 # SMBus block transfers (used for 8-bit addressing) carry at most 32 data bytes
 SMBUS_BLOCK_MAX = 32
@@ -61,6 +62,9 @@ KEYS = {
 
 REVERSE_KEYS = {v: k for k, v in KEYS.items()}
 CRC_CODE = 0xFE
+
+# Stored in an EFI variable, not in the EEPROM TLV
+CONFIG_CODE_KEY = "TLV_CODE_CONFIG_CODE"
 
 # TLV header: 8-byte signature, 1-byte version, 2-byte little-endian payload length
 TLV_SIGNATURE = b"TlvInfo\x00"
@@ -319,43 +323,42 @@ def write_efi_variable(value_str: str):
 
     success(f"Config code EFI variable {EFI_VAR_NAME} set successfully\n")
 
-def build_tlv(pairs) -> bytes:
+def encode_value(key: str, value: str) -> bytes:
+    """Validate one EEPROM TLV field and return its value bytes."""
+    if key == "TLV_CODE_CHS_TYPE":
+        try:
+            num = int(value, 16)
+        except ValueError:
+            num = -1
+        if not 0 <= num <= 0xFF:
+            raise TLVError("CHS_TYPE must be a valid hex uint8 (e.g. 0x23)")
+        val_bytes = struct.pack("B", num)
+    else:
+        try:
+            val_bytes = value.encode("ascii")
+        except UnicodeEncodeError as e:
+            raise TLVError(f"Value for {key} must be ASCII: {e}")
+
+    if key in max_lengths and len(val_bytes) > max_lengths[key]:
+        raise TLVError(f"Value for key '{key}' is too long (max {max_lengths[key]} bytes).")
+    return val_bytes
+
+def encode_tlv(pairs) -> bytes:
+    """
+    Validate <key> <value> pairs and build the EEPROM TLV blob. No side effects:
+    CONFIG_CODE is accepted but not encoded, since it lives in an EFI variable.
+    """
     if len(pairs) == 0 or len(pairs) % 2 != 0:
         raise TLVError("Key/value pairs must be provided in <key> <value> format.")
 
     payload = bytearray()
-
-    for i in range(0, len(pairs), 2):
-        key = pairs[i]
-        value = pairs[i + 1]
-
+    for key, value in zip(pairs[0::2], pairs[1::2]):
         if key not in KEYS:
             raise TLVError(f"Unknown key: {key}")
-        code = KEYS[key]
-
-        if key == "TLV_CODE_CHS_TYPE":
-            try:
-                num = int(value, 16)
-            except ValueError:
-                num = -1
-            if not 0 <= num <= 0xFF:
-                raise TLVError("CHS_TYPE must be a valid hex uint8 (e.g. 0x23)")
-            val_bytes = struct.pack("B", num)
-
-        elif key == "TLV_CODE_CONFIG_CODE":
-            write_efi_variable(value)
+        if key == CONFIG_CODE_KEY:
             continue
-
-        else:
-            try:
-                val_bytes = value.encode("ascii")
-            except UnicodeEncodeError as e:
-                raise TLVError(f"Value for {key} must be ASCII: {e}")
-
-        if key in max_lengths and len(val_bytes) > max_lengths[key]:
-            raise TLVError(f"Value for key '{key}' is too long (max {max_lengths[key]} bytes).")
-
-        payload.extend(struct.pack("BB", code, len(val_bytes)))
+        val_bytes = encode_value(key, value)
+        payload.extend(struct.pack("BB", KEYS[key], len(val_bytes)))
         payload.extend(val_bytes)
 
     # CRC placeholder entry
@@ -370,9 +373,26 @@ def build_tlv(pairs) -> bytes:
 
     # Fill CRC
     crc = binascii.crc32(tlv_data[:-4]) & 0xFFFFFFFF
-    tlv_data = tlv_data[:-4] + struct.pack("<I", crc)
+    return bytes(tlv_data[:-4] + struct.pack("<I", crc))
 
-    return bytes(tlv_data)
+def config_code_from_pairs(pairs):
+    """Return the CONFIG_CODE value in pairs (the last one if repeated), or None."""
+    config_code = None
+    for key, value in zip(pairs[0::2], pairs[1::2]):
+        if key == CONFIG_CODE_KEY:
+            config_code = value
+    return config_code
+
+def build_tlv(pairs) -> bytes:
+    """
+    Build the EEPROM TLV blob and, if CONFIG_CODE is among the pairs, write it to
+    the EFI variable. Every pair is validated before anything is written.
+    """
+    tlv_data = encode_tlv(pairs)
+    config_code = config_code_from_pairs(pairs)
+    if config_code is not None:
+        write_efi_variable(config_code)
+    return tlv_data
 
 # -----------------------------
 # EEPROM ops (only TLV-length bytes)
@@ -595,12 +615,34 @@ def main():
         parser.error("--offset must be non-negative")
     if args.page_size <= 0:
         parser.error("--page-size must be greater than zero")
-
-    if os.geteuid() != 0:
-        error("Root privileges are required to modify EFI variables and access /dev/i2c-*.")
+    if not args.read and (not args.pairs or (len(args.pairs) % 2) != 0):
+        parser.error("Key/value pairs must be provided in <key> <value> format.")
 
     eio = None
     try:
+        config_code = None
+        write_eeprom = False
+
+        if not args.read:
+            # Validate every pair and the TLV size up front: nothing is written
+            # and no prompt is shown unless the whole command line is valid.
+            tlv_data = encode_tlv(args.pairs)
+            config_code = config_code_from_pairs(args.pairs)
+            write_eeprom = not args.binary
+
+            max_bytes = addr_space_max_bytes(args.addr_width)
+            if len(tlv_data) > max_bytes:
+                raise TLVError(f"TLV blob length {len(tlv_data)} exceeds max {max_bytes} "
+                               f"for addr_width={args.addr_width}")
+            if write_eeprom and args.offset + len(tlv_data) > max_bytes:
+                raise TLVError(
+                    f"TLV at offset 0x{args.offset:X} ends at 0x{args.offset + len(tlv_data):X}, "
+                    f"exceeding max {max_bytes} for addr_width={args.addr_width}"
+                )
+
+        if os.geteuid() != 0:
+            raise TLVError("Root privileges are required to modify EFI variables and access /dev/i2c-*.")
+
         eio = EepromIO(
             i2c_bus=args.i2c_bus,
             dev_addr=args.eeprom_addr,
@@ -613,10 +655,7 @@ def main():
             parse_and_display(raw)
             return
 
-        if not args.pairs or (len(args.pairs) % 2) != 0:
-            parser.error("Key/value pairs must be provided in <key> <value> format.")
-
-        if not args.binary and not args.force_spd:
+        if write_eeprom and not args.force_spd:
             spd_description = detect_spd(eio)
             if spd_description:
                 raise TLVError(
@@ -626,27 +665,26 @@ def main():
                 )
 
         if not args.yes:
-            warning("This operation will overwrite TLV region in EEPROM (only TLV length bytes will be cleared/written).")
+            actions = []
+            if config_code is not None:
+                actions.append(f"set EFI variable {EFI_VAR_NAME}-{EFI_VAR_GUID} "
+                               f"({len(config_code.encode('utf-8'))} bytes)")
+            if write_eeprom:
+                actions.append(f"overwrite {len(tlv_data)} bytes of EEPROM 0x{args.eeprom_addr:02X} "
+                               f"on I2C bus {args.i2c_bus} at offset 0x{args.offset:X} "
+                               f"(only TLV length bytes will be cleared/written)")
+            if args.binary:
+                actions.append(f"save the TLV binary to {BINARY_OUTPUT_PATH}")
+            warning("This operation will:\n" + "\n".join(f"  - {action}" for action in actions))
             if input("Proceed? [y/N]: ").lower() != 'y':
                 sys.exit("Operation cancelled.")
 
-        tlv_data = build_tlv(args.pairs)
-
-        if len(tlv_data) > eio.max_bytes:
-            raise TLVError(f"TLV blob length {len(tlv_data)} exceeds max {eio.max_bytes} "
-                           f"for addr_width={args.addr_width}")
-
-        if not args.binary and args.offset + len(tlv_data) > eio.max_bytes:
-            raise TLVError(
-                f"TLV at offset 0x{args.offset:X} ends at 0x{args.offset + len(tlv_data):X}, "
-                f"exceeding max {eio.max_bytes} for addr_width={args.addr_width}"
-            )
+        tlv_data = build_tlv(args.pairs)  # also sets the CONFIG_CODE EFI variable, if given
 
         if args.binary:
-            path = "/tmp/eeprom_tlv.bin"
-            with open(path, "wb") as f:
+            with open(BINARY_OUTPUT_PATH, "wb") as f:
                 f.write(tlv_data)
-            info(f"TLV binary saved to {path}")
+            info(f"TLV binary saved to {BINARY_OUTPUT_PATH}")
             return
 
         clear_region(eio, len(tlv_data), eio.page_size, args.poll_write, args.offset)
