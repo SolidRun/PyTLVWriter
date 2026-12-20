@@ -621,6 +621,7 @@ def main():
     eio = None
     try:
         config_code = None
+        config_only = False
         write_eeprom = False
 
         if not args.read:
@@ -628,7 +629,8 @@ def main():
             # and no prompt is shown unless the whole command line is valid.
             tlv_data = encode_tlv(args.pairs)
             config_code = config_code_from_pairs(args.pairs)
-            write_eeprom = not args.binary
+            config_only = all(key == CONFIG_CODE_KEY for key in args.pairs[0::2])
+            write_eeprom = not args.binary and not config_only
 
             max_bytes = addr_space_max_bytes(args.addr_width)
             if len(tlv_data) > max_bytes:
@@ -643,17 +645,23 @@ def main():
         if os.geteuid() != 0:
             raise TLVError("Root privileges are required to modify EFI variables and access /dev/i2c-*.")
 
-        eio = EepromIO(
-            i2c_bus=args.i2c_bus,
-            dev_addr=args.eeprom_addr,
-            addr_width=args.addr_width,
-            page_size=args.page_size
-        )
+        # Open the I2C bus only when the EEPROM will actually be accessed
+        if args.read or write_eeprom:
+            eio = EepromIO(
+                i2c_bus=args.i2c_bus,
+                dev_addr=args.eeprom_addr,
+                addr_width=args.addr_width,
+                page_size=args.page_size
+            )
 
         if args.read:
             raw = read_tlv_auto(eio, eio.page_size, args.offset)
             parse_and_display(raw)
             return
+
+        if config_only and not args.binary:
+            info(f"Only {CONFIG_CODE_KEY} given: EEPROM 0x{args.eeprom_addr:02X} on I2C bus "
+                 f"{args.i2c_bus} will not be accessed.")
 
         if write_eeprom and not args.force_spd:
             spd_description = detect_spd(eio)
@@ -685,19 +693,18 @@ def main():
             with open(BINARY_OUTPUT_PATH, "wb") as f:
                 f.write(tlv_data)
             info(f"TLV binary saved to {BINARY_OUTPUT_PATH}")
-            return
+        elif write_eeprom:
+            clear_region(eio, len(tlv_data), eio.page_size, args.poll_write, args.offset)
+            write_region(eio, tlv_data, eio.page_size, args.poll_write, args.offset)
 
-        clear_region(eio, len(tlv_data), eio.page_size, args.poll_write, args.offset)
-        write_region(eio, tlv_data, eio.page_size, args.poll_write, args.offset)
+            success(
+                f"TLV data written successfully at offset 0x{args.offset:X} "
+                f"({len(tlv_data)} bytes). Max space for addr-width={args.addr_width} "
+                f"is {eio.max_bytes} bytes.\n"
+            )
 
-        success(
-            f"TLV data written successfully at offset 0x{args.offset:X} "
-            f"({len(tlv_data)} bytes). Max space for addr-width={args.addr_width} "
-            f"is {eio.max_bytes} bytes.\n"
-        )
-
-        if args.verify:
-            verify_region(eio, tlv_data, eio.page_size, args.offset)
+            if args.verify:
+                verify_region(eio, tlv_data, eio.page_size, args.offset)
 
     except TLVError as e:
         error(str(e))
