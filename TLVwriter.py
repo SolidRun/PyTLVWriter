@@ -12,6 +12,9 @@ import argparse
 # -----------------------------
 DEFAULT_PAGE_SIZE = 16
 
+# SMBus block transfers (used for 8-bit addressing) carry at most 32 data bytes
+SMBUS_BLOCK_MAX = 32
+
 # ioctl code for FS_IOC_SETFLAGS
 FS_IOC_SETFLAGS = 0x40086602
 
@@ -116,14 +119,20 @@ class EepromIO:
       - addr_width=8  -> uses smbus (block read/write with command byte)
       - addr_width=16 -> uses smbus2 + i2c_msg (combined write addr_hi/lo then read)
     Enforces max address space statically based on addr_width.
+    In 8-bit mode, page_size is capped at SMBUS_BLOCK_MAX.
     """
 
     def __init__(self, i2c_bus: int, dev_addr: int, addr_width: int, page_size: int):
         self.i2c_bus = i2c_bus
         self.dev_addr = dev_addr
         self.addr_width = addr_width
-        self.page_size = page_size
         self.max_bytes = addr_space_max_bytes(addr_width)
+
+        if addr_width == 8 and page_size > SMBUS_BLOCK_MAX:
+            warning(f"--page-size {page_size} exceeds the {SMBUS_BLOCK_MAX}-byte SMBus block limit "
+                    f"of 8-bit addressing; using {SMBUS_BLOCK_MAX}.")
+            page_size = SMBUS_BLOCK_MAX
+        self.page_size = page_size
 
         self._bus = None
         self._mode = None  # "smbus" or "smbus2"
@@ -169,8 +178,14 @@ class EepromIO:
         self._bounds_check(offset, length)
 
         if self.addr_width == 8:
-            # SMBus block read: command byte is the offset
-            return self._bus.read_i2c_block_data(self.dev_addr, offset & 0xFF, length)
+            # SMBus block read: command byte is the offset; at most 32 bytes per transfer
+            data = []
+            pos, end = offset, offset + length
+            while pos < end:
+                n = min(SMBUS_BLOCK_MAX, end - pos)
+                data.extend(self._bus.read_i2c_block_data(self.dev_addr, pos & 0xFF, n))
+                pos += n
+            return data
 
         # 16-bit: combined write(address_hi,address_lo) then read(length)
         hi = (offset >> 8) & 0xFF
@@ -184,6 +199,9 @@ class EepromIO:
         self._bounds_check(offset, len(data_bytes))
 
         if self.addr_width == 8:
+            if len(data_bytes) > SMBUS_BLOCK_MAX:
+                raise TLVError(f"SMBus block write of {len(data_bytes)} bytes exceeds the "
+                               f"{SMBUS_BLOCK_MAX}-byte limit")
             # SMBus block write: command byte is the offset
             self._bus.write_i2c_block_data(self.dev_addr, offset & 0xFF, list(data_bytes))
             return
@@ -536,7 +554,8 @@ def main():
     parser.add_argument('--addr-width',   type=int, choices=[8, 16], default=8,
                         help='EEPROM internal address width in bits (8 or 16)')
     parser.add_argument('--page-size', dest='page_size', type=int, default=DEFAULT_PAGE_SIZE,
-                        help='Max bytes per page write (device dependent)')
+                        help=f'Max bytes per page write (device dependent; capped at {SMBUS_BLOCK_MAX} '
+                             f'with --addr-width 8)')
     parser.add_argument('-o', '--offset', type=lambda x: int(x, 0), default=0,
                         help='EEPROM offset for TLV read/write (default: 0)')
     parser.add_argument('--poll-write', action='store_true',
@@ -568,7 +587,7 @@ def main():
         )
 
         if args.read:
-            raw = read_tlv_auto(eio, args.page_size, args.offset)
+            raw = read_tlv_auto(eio, eio.page_size, args.offset)
             parse_and_display(raw)
             return
 
@@ -608,8 +627,8 @@ def main():
             info(f"TLV binary saved to {path}")
             return
 
-        clear_region(eio, len(tlv_data), args.page_size, args.poll_write, args.offset)
-        write_region(eio, tlv_data, args.page_size, args.poll_write, args.offset)
+        clear_region(eio, len(tlv_data), eio.page_size, args.poll_write, args.offset)
+        write_region(eio, tlv_data, eio.page_size, args.poll_write, args.offset)
 
         success(
             f"TLV data written successfully at offset 0x{args.offset:X} "
@@ -618,7 +637,7 @@ def main():
         )
 
         if args.verify:
-            verify_region(eio, tlv_data, args.page_size, args.offset)
+            verify_region(eio, tlv_data, eio.page_size, args.offset)
 
     except TLVError as e:
         error(str(e))
