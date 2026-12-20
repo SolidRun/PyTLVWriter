@@ -62,6 +62,11 @@ KEYS = {
 REVERSE_KEYS = {v: k for k, v in KEYS.items()}
 CRC_CODE = 0xFE
 
+# TLV header: 8-byte signature, 1-byte version, 2-byte little-endian payload length
+TLV_SIGNATURE = b"TlvInfo\x00"
+TLV_VERSION = 1
+TLV_HEADER_LEN = 11
+
 max_lengths = {
     "TLV_CODE_FAMILY": 20,
     "TLV_CODE_PLATFORM_NAME": 24,
@@ -344,10 +349,8 @@ def build_tlv(pairs) -> bytes:
     payload.extend(struct.pack("BB", CRC_CODE, 4))
     payload.extend(b'\x00\x00\x00\x00')
 
-    header = bytearray()
-    sig = b"TlvInfo" + b"\0" * (8 - len("TlvInfo"))
-    header.extend(sig)
-    header.append(1)  # version
+    header = bytearray(TLV_SIGNATURE)
+    header.append(TLV_VERSION)
     header.extend(struct.pack("<H", len(payload)))
 
     tlv_data = header + payload
@@ -497,16 +500,25 @@ def verify_region(eio: EepromIO, expected: bytes, page_size: int,
 def read_tlv_auto(eio: EepromIO, page_size: int, base_offset: int = 0) -> bytes:
     """
     Read just enough bytes to parse the TLV:
-      - read 11 bytes header
+      - read 11 bytes header and check the 'TlvInfo' signature
       - parse payload_len
       - read (11 + payload_len) bytes total
     """
-    hdr = bytes(eio.read(base_offset, 11))
-    if len(hdr) < 11:
-        return hdr
+    hdr = bytes(eio.read(base_offset, TLV_HEADER_LEN))
+    if len(hdr) < TLV_HEADER_LEN:
+        raise TLVError(f"Short read: got {len(hdr)} of {TLV_HEADER_LEN} TLV header bytes")
+
+    if hdr[:8] != TLV_SIGNATURE:
+        if all(b == 0xFF for b in hdr):
+            detail = "region is blank (all 0xFF)"
+        elif all(b == 0x00 for b in hdr):
+            detail = "region is blank (all 0x00)"
+        else:
+            detail = f"signature bytes are {hdr[:8].hex()}"
+        raise TLVError(f"No TLV found at offset 0x{base_offset:X}: {detail}")
 
     payload_len = struct.unpack('<H', hdr[9:11])[0]
-    total = 11 + payload_len
+    total = TLV_HEADER_LEN + payload_len
 
     if base_offset + total > eio.max_bytes:
         raise TLVError(
@@ -515,7 +527,7 @@ def read_tlv_auto(eio: EepromIO, page_size: int, base_offset: int = 0) -> bytes:
         )
 
     out = bytearray(hdr)
-    offset = 11
+    offset = TLV_HEADER_LEN
     while offset < total:
         n = min(page_size, total - offset)
         out.extend(eio.read(base_offset + offset, n))
