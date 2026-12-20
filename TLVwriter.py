@@ -82,8 +82,11 @@ max_lengths = {
 }
 
 # -----------------------------
-# Logging helpers
+# Errors and logging helpers
 # -----------------------------
+class TLVError(Exception):
+    """A user-facing failure. Helpers raise it; main() reports it and exits."""
+
 def error(message, code=1):
     print(f"{RED}Error: {message}{RESET}", file=sys.stderr)
     sys.exit(code)
@@ -102,7 +105,7 @@ def addr_space_max_bytes(addr_width: int) -> int:
         return 256
     if addr_width == 16:
         return 65536
-    error(f"Unsupported addr_width: {addr_width}")
+    raise TLVError(f"Unsupported addr_width: {addr_width}")
 
 # -----------------------------
 # EEPROM I/O (smbus for 8-bit, smbus2 for 16-bit)
@@ -130,18 +133,22 @@ class EepromIO:
             try:
                 import smbus
             except Exception as e:
-                error(f"Python smbus is required for 8-bit addressing mode but import failed: {e}")
-            self._bus = smbus.SMBus(i2c_bus)
+                raise TLVError(f"Python smbus is required for 8-bit addressing mode but import failed: {e}")
+            bus_class = smbus.SMBus
             self._mode = "smbus"
         else:
             try:
                 from smbus2 import SMBus, i2c_msg
             except Exception as e:
-                error(f"16-bit EEPROM addressing requires smbus2, but import failed: {e}")
-
-            self._bus = SMBus(i2c_bus)
+                raise TLVError(f"16-bit EEPROM addressing requires smbus2, but import failed: {e}")
+            bus_class = SMBus
             self._mode = "smbus2"
             self._i2c_msg = i2c_msg
+
+        try:
+            self._bus = bus_class(i2c_bus)
+        except OSError as e:
+            raise TLVError(f"Unable to open I2C bus {i2c_bus}: {e}")
 
     def close(self):
         if self._bus is not None:
@@ -153,9 +160,10 @@ class EepromIO:
 
     def _bounds_check(self, offset: int, length: int):
         if offset < 0 or length < 0:
-            error("Negative offset/length not allowed")
+            raise TLVError("Negative offset/length not allowed")
         if offset + length > self.max_bytes:
-            error(f"Access out of range: offset {offset} + len {length} exceeds max {self.max_bytes} for addr_width={self.addr_width}")
+            raise TLVError(f"Access out of range: offset {offset} + len {length} exceeds max "
+                           f"{self.max_bytes} for addr_width={self.addr_width}")
 
     def read(self, offset: int, length: int):
         self._bounds_check(offset, length)
@@ -273,14 +281,14 @@ def write_efi_variable(value_str: str):
     try:
         with open(var_path, 'wb') as f:
             f.write(payload)
-    except Exception as e:
-        error(f"Unable to write EFI variable: {e}")
+    except OSError as e:
+        raise TLVError(f"Unable to write EFI variable: {e}")
 
     success(f"Config code EFI variable {EFI_VAR_NAME} set successfully\n")
 
 def build_tlv(pairs) -> bytes:
     if len(pairs) == 0 or len(pairs) % 2 != 0:
-        error("Key/value pairs must be provided in <key> <value> format.")
+        raise TLVError("Key/value pairs must be provided in <key> <value> format.")
 
     payload = bytearray()
 
@@ -289,17 +297,17 @@ def build_tlv(pairs) -> bytes:
         value = pairs[i + 1]
 
         if key not in KEYS:
-            error(f"Unknown key: {key}")
+            raise TLVError(f"Unknown key: {key}")
         code = KEYS[key]
 
         if key == "TLV_CODE_CHS_TYPE":
             try:
                 num = int(value, 16)
-                if not 0 <= num <= 0xFF:
-                    raise ValueError
-                val_bytes = struct.pack("B", num)
             except ValueError:
-                error("CHS_TYPE must be a valid hex uint8 (e.g. 0x23)")
+                num = -1
+            if not 0 <= num <= 0xFF:
+                raise TLVError("CHS_TYPE must be a valid hex uint8 (e.g. 0x23)")
+            val_bytes = struct.pack("B", num)
 
         elif key == "TLV_CODE_CONFIG_CODE":
             write_efi_variable(value)
@@ -308,11 +316,11 @@ def build_tlv(pairs) -> bytes:
         else:
             try:
                 val_bytes = value.encode("ascii")
-            except Exception as e:
-                error(f"Value for {key} must be ASCII: {e}")
+            except UnicodeEncodeError as e:
+                raise TLVError(f"Value for {key} must be ASCII: {e}")
 
         if key in max_lengths and len(val_bytes) > max_lengths[key]:
-            error(f"Value for key '{key}' is too long (max {max_lengths[key]} bytes).")
+            raise TLVError(f"Value for key '{key}' is too long (max {max_lengths[key]} bytes).")
 
         payload.extend(struct.pack("BB", code, len(val_bytes)))
         payload.extend(val_bytes)
@@ -461,13 +469,13 @@ def verify_region(eio: EepromIO, expected: bytes, page_size: int,
             if expected_byte != actual_byte
         ), min(len(expected), len(actual)))
         if mismatch >= len(actual):
-            error(
+            raise TLVError(
                 f"EEPROM verification failed: read only {len(actual)} of "
                 f"{len(expected)} expected bytes"
             )
         absolute_offset = base_offset + mismatch
-        error(f"EEPROM verification failed at offset 0x{absolute_offset:04X}: "
-              f"expected 0x{expected[mismatch]:02X}, read 0x{actual[mismatch]:02X}")
+        raise TLVError(f"EEPROM verification failed at offset 0x{absolute_offset:04X}: "
+                       f"expected 0x{expected[mismatch]:02X}, read 0x{actual[mismatch]:02X}")
 
     success(f"EEPROM verification successful ({len(expected)} bytes matched).")
 
@@ -486,7 +494,7 @@ def read_tlv_auto(eio: EepromIO, page_size: int, base_offset: int = 0) -> bytes:
     total = 11 + payload_len
 
     if base_offset + total > eio.max_bytes:
-        error(
+        raise TLVError(
             f"TLV at offset 0x{base_offset:X} claims total length {total}, "
             f"exceeding max address space {eio.max_bytes}"
         )
@@ -550,14 +558,15 @@ def main():
     if os.geteuid() != 0:
         error("Root privileges are required to modify EFI variables and access /dev/i2c-*.")
 
-    eio = EepromIO(
-        i2c_bus=args.i2c_bus,
-        dev_addr=args.eeprom_addr,
-        addr_width=args.addr_width,
-        page_size=args.page_size
-    )
-
+    eio = None
     try:
+        eio = EepromIO(
+            i2c_bus=args.i2c_bus,
+            dev_addr=args.eeprom_addr,
+            addr_width=args.addr_width,
+            page_size=args.page_size
+        )
+
         if args.read:
             raw = read_tlv_auto(eio, args.page_size, args.offset)
             parse_and_display(raw)
@@ -569,7 +578,7 @@ def main():
         if not args.binary and not args.force_spd:
             spd_description = detect_spd(eio)
             if spd_description:
-                error(
+                raise TLVError(
                     f"Refusing to write: device 0x{args.eeprom_addr:02X} on I2C bus "
                     f"{args.i2c_bus} looks like SPD ({spd_description}). Writing would "
                     "damage the DIMM's SPD data. Use --force-spd only if this is intentional."
@@ -583,10 +592,11 @@ def main():
         tlv_data = build_tlv(args.pairs)
 
         if len(tlv_data) > eio.max_bytes:
-            error(f"TLV blob length {len(tlv_data)} exceeds max {eio.max_bytes} for addr_width={args.addr_width}")
+            raise TLVError(f"TLV blob length {len(tlv_data)} exceeds max {eio.max_bytes} "
+                           f"for addr_width={args.addr_width}")
 
         if not args.binary and args.offset + len(tlv_data) > eio.max_bytes:
-            error(
+            raise TLVError(
                 f"TLV at offset 0x{args.offset:X} ends at 0x{args.offset + len(tlv_data):X}, "
                 f"exceeding max {eio.max_bytes} for addr_width={args.addr_width}"
             )
@@ -610,8 +620,13 @@ def main():
         if args.verify:
             verify_region(eio, tlv_data, args.page_size, args.offset)
 
+    except TLVError as e:
+        error(str(e))
+    except OSError as e:
+        error(f"I/O error: {e}")
     finally:
-        eio.close()
+        if eio is not None:
+            eio.close()
 
 if __name__ == "__main__":
     main()
